@@ -1,91 +1,110 @@
+"""Turn a photo or scan of an invoice into structured JSON and CSV.
 
-import os
-import re
+PaddleOCR reads the text, then Mistral-7B-Instruct picks out the invoice
+number, dates, customer, line items and GST totals.
+
+    python invoice_parsing.py invoice.jpg
+"""
+import argparse
 import json
-import cv2
-import numpy as np
+import re
+from pathlib import Path
+
 import pandas as pd
-from PIL import Image
-from paddleocr import PaddleOCR
-from transformers import pipeline, AutoTokenizer, AutoModelForCausalLM
 import torch
+from paddleocr import PaddleOCR
+from transformers import AutoModelForCausalLM, AutoTokenizer
 
-# ---------------- STEP 1: RUN OCR WITH PADDLEOCR ---------------- #
+MODEL_ID = "mistralai/Mistral-7B-Instruct-v0.1"
 
-# Initialize PaddleOCR
-ocr = PaddleOCR(use_angle_cls=True, lang="en")
+PROMPT = """You are reading the OCR text of an invoice. Return only a JSON object with these keys:
+"Invoice Number", "Invoice Date", "Customer Name", "Customer Address",
+"Purchased Items" (a list of objects with "Item Name", "Quantity", "Rate", "Amount"),
+"CGST", "SGST", "Taxable Value", "Total Amount".
+Use numbers for amounts and null for anything you can't find.
 
-# Load Invoice Image
-image_path = "/path/to/your/invoice.png"  # Replace with actual path
-ocr_results = ocr.ocr(image_path, cls=True)
+Invoice text:
+{text}"""
 
-# Extract text from OCR results
-extracted_text = "\n".join([word[1][0] for line in ocr_results for word in line])
 
-# Clean OCR text: Remove multiple spaces and unnecessary characters
-extracted_text = re.sub(r"\s+", " ", extracted_text).strip()
+def ocr_text(image_path: Path) -> str:
+    ocr = PaddleOCR(use_angle_cls=True, lang="en", show_log=False)
+    result = ocr.ocr(str(image_path), cls=True)
+    lines = [word[1][0] for page in result if page for word in page]
+    return "\n".join(lines)
 
-# Print extracted text for debugging
-print("Extracted Text:\n", extracted_text)
 
-# ---------------- STEP 2: USE MISTRAL-7B MODEL FOR INVOICE PARSING ---------------- #
+def first_json_object(text: str):
+    """Return the first complete {...} block in the model's reply, parsed."""
+    start = text.find("{")
+    while start != -1:
+        depth = 0
+        for i, ch in enumerate(text[start:], start):
+            depth += ch == "{"
+            depth -= ch == "}"
+            if depth == 0:
+                try:
+                    return json.loads(text[start:i + 1])
+                except json.JSONDecodeError:
+                    break
+        start = text.find("{", start + 1)
+    return None
 
-# Load Mistral-7B Model & Tokenizer
-model_id = "mistralai/Mistral-7B-Instruct-v0.1"
-tokenizer = AutoTokenizer.from_pretrained(model_id)
-model = AutoModelForCausalLM.from_pretrained(model_id)
 
-# Set device to CPU (or CUDA if available)
-device = "cuda" if torch.cuda.is_available() else "cpu"
-model.to(device)
+def parse_with_llm(text: str, model_id: str = MODEL_ID) -> dict:
+    device = "cuda" if torch.cuda.is_available() else "cpu"
+    tokenizer = AutoTokenizer.from_pretrained(model_id)
+    model = AutoModelForCausalLM.from_pretrained(
+        model_id, torch_dtype=torch.float16 if device == "cuda" else torch.float32
+    ).to(device)
 
-# Function to Use Mistral AI for Smart Invoice Parsing
-def parse_invoice_with_mistral(raw_text):
-    prompt = f'''
-    Extract structured invoice details in JSON format with fields:
-    - Invoice Number, Invoice Date, Customer Name, Customer Address
-    - Purchased Items (Item Names, Quantity, Price)
-    - SGST, CGST, Tax Total, Full Total
-
-    Extracted Invoice Text:
-    {raw_text}
-
-    Return structured JSON output.
-    '''
-
-    inputs = tokenizer(prompt, return_tensors="pt", truncation=True, max_length=2048).to(device)
-
+    messages = [{"role": "user", "content": PROMPT.format(text=text)}]
+    inputs = tokenizer.apply_chat_template(messages, add_generation_prompt=True, return_tensors="pt").to(device)
     with torch.no_grad():
-        output = model.generate(**inputs, max_new_tokens=500, do_sample=True, temperature=0.5)
+        output = model.generate(inputs, max_new_tokens=700, do_sample=False,
+                                pad_token_id=tokenizer.eos_token_id)
+    # Decode only the new tokens, not the prompt we sent.
+    reply = tokenizer.decode(output[0][inputs.shape[1]:], skip_special_tokens=True)
 
-    structured_json = tokenizer.decode(output[0], skip_special_tokens=True)
+    data = first_json_object(reply)
+    if data is None:
+        return {"error": "The model did not return valid JSON", "model_reply": reply, "raw_text": text}
+    return data
 
-    try:
-        structured_invoice = json.loads(structured_json)
-    except json.JSONDecodeError:
-        print("\n⚠️ AI Parsing Failed! Returning raw text instead.")
-        return {"error": "Mistral AI failed to structure the data", "raw_text": raw_text}
 
-    return structured_invoice
+def to_rows(invoice: dict) -> pd.DataFrame:
+    """One row per line item, with the invoice-level fields repeated on each row."""
+    header = {k: v for k, v in invoice.items() if not isinstance(v, (list, dict))}
+    items = invoice.get("Purchased Items") or [{}]
+    return pd.DataFrame([{**header, **item} for item in items])
 
-# Use Mistral AI for final structuring
-structured_invoice = parse_invoice_with_mistral(extracted_text)
 
-# ---------------- STEP 3: SAVE RESULTS ---------------- #
+def main():
+    p = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    p.add_argument("image", type=Path, help="invoice image (png, jpg)")
+    p.add_argument("--out", type=Path, default=Path("output"), help="folder for the JSON and CSV")
+    p.add_argument("--model", default=MODEL_ID, help="Hugging Face model id")
+    a = p.parse_args()
 
-# Print Final Extracted Invoice
-print("\n🧾 Final Extracted Invoice:")
-print(json.dumps(structured_invoice, indent=4))
+    if not a.image.exists():
+        raise SystemExit(f"No such file: {a.image}")
 
-# Save extracted data to a JSON file
-output_file = "invoice_extracted_data.json"
-with open(output_file, "w") as f:
-    json.dump(structured_invoice, f, indent=4)
+    text = ocr_text(a.image)
+    print(f"OCR read {len(text.splitlines())} lines")
+    invoice = parse_with_llm(text, a.model)
 
-# Convert extracted data to a Pandas DataFrame for visualization
-df_invoice = pd.DataFrame.from_dict(structured_invoice, orient="index", columns=["Extracted Value"])
+    a.out.mkdir(parents=True, exist_ok=True)
+    json_path = a.out / f"{a.image.stem}.json"
+    json_path.write_text(json.dumps(invoice, indent=2, ensure_ascii=False))
+    print(json.dumps(invoice, indent=2, ensure_ascii=False))
 
-# Save as CSV
-df_invoice.to_csv("invoice_extracted_data.csv")
+    if "error" not in invoice:
+        csv_path = a.out / f"{a.image.stem}.csv"
+        to_rows(invoice).to_csv(csv_path, index=False)
+        print(f"\nSaved {json_path} and {csv_path}")
+    else:
+        print(f"\nSaved {json_path} (the model's reply couldn't be parsed)")
 
-print(f"Extracted invoice data saved to: {output_file} and invoice_extracted_data.csv")
+
+if __name__ == "__main__":
+    main()

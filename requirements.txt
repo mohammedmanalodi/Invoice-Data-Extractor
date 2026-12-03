@@ -1,7 +1,7 @@
-
 paddlepaddle
-paddleocr
-transformers
+paddleocr<3
+transformers>=4.36
 torch
+accelerate
 pandas
 Pillow
